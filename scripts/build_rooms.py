@@ -11,6 +11,7 @@ job never publishes partial data (the previously published file stays live).
 Stdlib only — no pip install needed.
 """
 import datetime
+import html
 import json
 import os
 import re
@@ -35,8 +36,8 @@ ROOM_TYPES = {
     "tutorial": re.compile(r"tutorial|tutorat", re.I),
 }
 
-# Public LibCal hours feed (no API key needed). Used only for branch
-# coordinates, for the widget's map view.
+# Public LibCal hours feed (no API key needed). Used for branch coordinates
+# (map), and each location's URL and contact phone when filled in in LibCal.
 HOURS_FEED = "https://wpl.libcal.com/api_hours_today.php?iid=3164&lid=0&format=json"
 
 # Spaces location ID -> Hours location ID. LibCal numbers them separately.
@@ -130,27 +131,52 @@ def room_type(category_name):
     return None
 
 
-def branch_coords():
-    """{hours_lid: (lat, lng)} from the public hours feed. Non-fatal: if the
-    feed is down, branches just have no coordinates (widget hides maps)."""
+PHONE_RE = re.compile(r"\(?(\d{3})\)?[\s.-]*(\d{3})[\s.-]*(\d{4})")
+
+
+def parse_phone(contact):
+    """First phone number in LibCal's location 'contact' field, as 204-986-4936.
+    The field is free text (e.g. "Telephone: 204-986-4936"); any HTML in it is
+    ignored. Returns None if there's no number."""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", html.unescape(contact or "")))
+    m = PHONE_RE.search(text)
+    return "-".join(m.groups()) if m else None
+
+
+def branch_details():
+    """{hours_lid: {lat, lng, url, phone}} from the public hours feed, keeping
+    only what's present. Non-fatal: if the feed is down, branches just have no
+    coordinates/links/phones (the widget hides what it doesn't have)."""
     req = urllib.request.Request(HOURS_FEED, headers={"User-Agent": "wpl-room-finder-build/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             locs = json.load(resp).get("locations") or []
     except (urllib.error.URLError, ValueError) as e:
-        print(f"  WARNING hours feed unavailable, no coordinates: {e}", file=sys.stderr)
+        print(f"  WARNING hours feed unavailable, no coordinates/contacts: {e}", file=sys.stderr)
         return {}
-    coords = {}
+    details = {}
     for loc in locs:
         try:
-            coords[int(loc["lid"])] = (float(loc["lat"]), float(loc["long"]))
+            lid = int(loc["lid"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        d = {}
+        try:
+            d["lat"], d["lng"] = float(loc["lat"]), float(loc["long"])
         except (KeyError, TypeError, ValueError):
             pass  # no coordinates for this location
-    return coords
+        url = (loc.get("url") or "").strip()
+        if url.lower().startswith(("http://", "https://")):
+            d["url"] = url
+        phone = parse_phone(loc.get("contact"))
+        if phone:
+            d["phone"] = phone
+        details[lid] = d
+    return details
 
 
 def build(api):
-    coords = branch_coords()
+    details = branch_details()
     # 1. Categories per branch.
     locs = api.fetch_many("/space/categories", LIDS, "lid")
     branches, categories = [], []
@@ -159,8 +185,7 @@ def build(api):
         if not loc:
             continue
         branch = {"lid": lid, "name": loc.get("name", ""), "order": order}
-        if HOURS_LID.get(lid) in coords:
-            branch["lat"], branch["lng"] = coords[HOURS_LID[lid]]
+        branch.update(details.get(HOURS_LID.get(lid), {}))
         branches.append(branch)
         for cat in loc.get("categories") or []:
             t = room_type(cat.get("name"))
@@ -237,7 +262,9 @@ def main():
     by_type = {t: sum(r["type"] == t for r in data["rooms"]) for t in ROOM_TYPES}
     print(f"{len(data['branches'])} branches, {len(data['rooms'])} rooms {by_type}, "
           f"{len(data['filters'])} filters, "
-          f"{sum('lat' in b for b in data['branches'])} branches with coordinates — "
+          f"{sum('lat' in b for b in data['branches'])} branches with coordinates, "
+          f"{sum('phone' in b for b in data['branches'])} with phone, "
+          f"{sum('url' in b for b in data['branches'])} with link — "
           f"{api.requests} API requests, {api.failures} failures")
 
     if api.failures or not data["rooms"]:
