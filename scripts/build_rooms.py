@@ -11,7 +11,6 @@ job never publishes partial data (the previously published file stays live).
 Stdlib only — no pip install needed.
 """
 import datetime
-import html
 import json
 import os
 import re
@@ -37,7 +36,7 @@ ROOM_TYPES = {
 }
 
 # Public LibCal hours feed (no API key needed). Used for branch coordinates
-# (map), and each location's URL and contact phone when filled in in LibCal.
+# (map), and each location's URL when filled in in LibCal.
 HOURS_FEED = "https://wpl.libcal.com/api_hours_today.php?iid=3164&lid=0&format=json"
 
 # Spaces location ID -> Hours location ID. LibCal numbers them separately.
@@ -131,28 +130,16 @@ def room_type(category_name):
     return None
 
 
-PHONE_RE = re.compile(r"\(?(\d{3})\)?[\s.-]*(\d{3})[\s.-]*(\d{4})")
-
-
-def parse_phone(contact):
-    """First phone number in LibCal's location 'contact' field, as 204-986-4936.
-    The field is free text (e.g. "Telephone: 204-986-4936"); any HTML in it is
-    ignored. Returns None if there's no number."""
-    text = html.unescape(re.sub(r"<[^>]+>", " ", html.unescape(contact or "")))
-    m = PHONE_RE.search(text)
-    return "-".join(m.groups()) if m else None
-
-
 def branch_details():
-    """{hours_lid: {lat, lng, url, phone}} from the public hours feed, keeping
-    only what's present. Non-fatal: if the feed is down, branches just have no
-    coordinates/links/phones (the widget hides what it doesn't have)."""
+    """{hours_lid: {lat, lng, url}} from the public hours feed, keeping only
+    what's present. Non-fatal: if the feed is down, branches just have no
+    coordinates/links (the widget hides what it doesn't have)."""
     req = urllib.request.Request(HOURS_FEED, headers={"User-Agent": "wpl-room-finder-build/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             locs = json.load(resp).get("locations") or []
     except (urllib.error.URLError, ValueError) as e:
-        print(f"  WARNING hours feed unavailable, no coordinates/contacts: {e}", file=sys.stderr)
+        print(f"  WARNING hours feed unavailable, no coordinates: {e}", file=sys.stderr)
         return {}
     details = {}
     for loc in locs:
@@ -168,11 +155,15 @@ def branch_details():
         url = (loc.get("url") or "").strip()
         if url.lower().startswith(("http://", "https://")):
             d["url"] = url
-        phone = parse_phone(loc.get("contact"))
-        if phone:
-            d["phone"] = phone
         details[lid] = d
     return details
+
+
+def branch_record(lid, name, order, details):
+    """One entry for the JSON's "branches" list."""
+    branch = {"lid": lid, "name": name, "order": order}
+    branch.update(details.get(HOURS_LID.get(lid), {}))
+    return branch
 
 
 def build(api):
@@ -184,8 +175,7 @@ def build(api):
         loc = locs.get(str(lid))
         if not loc:
             continue
-        branch = {"lid": lid, "name": loc.get("name", ""), "order": order}
-        branch.update(details.get(HOURS_LID.get(lid), {}))
+        branch = branch_record(lid, loc.get("name", ""), order, details)
         branches.append(branch)
         for cat in loc.get("categories") or []:
             t = room_type(cat.get("name"))
@@ -263,7 +253,6 @@ def main():
     print(f"{len(data['branches'])} branches, {len(data['rooms'])} rooms {by_type}, "
           f"{len(data['filters'])} filters, "
           f"{sum('lat' in b for b in data['branches'])} branches with coordinates, "
-          f"{sum('phone' in b for b in data['branches'])} with phone, "
           f"{sum('url' in b for b in data['branches'])} with link — "
           f"{api.requests} API requests, {api.failures} failures")
 
